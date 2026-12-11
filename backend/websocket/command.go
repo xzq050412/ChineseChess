@@ -41,6 +41,9 @@ type hubCommand struct {
 	commandType CommendType
 	client      *Client
 	payload     any
+	// session 用于识别命令属于哪一次连接，
+	// 重连后旧连接产生的延迟命令（如断线）会被忽略。
+	session *connSession
 }
 
 // 新增：悔棋请求 payload 结构（用于在命令中传递数据）

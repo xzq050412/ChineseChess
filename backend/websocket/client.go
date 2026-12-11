@@ -1,7 +1,9 @@
 package websocket
 
 import (
+	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -24,39 +26,159 @@ const (
 	roleBlack
 )
 
+const (
+	// clientSendBuffer 是每个连接发送队列的长度。
+	// 队列满说明客户端消费过慢，直接断开而不是阻塞 Hub。
+	clientSendBuffer = 256
+	// writeWait 是单条消息（含 ping）的写超时。
+	writeWait = 10 * time.Second
+)
+
+// connSession 表示一次具体的 WebSocket 连接。
+// 重连时 Client 会切换到新的 session，旧 session 会被关闭，
+// 因此旧连接的读写 goroutine 不会影响新连接。
+type connSession struct {
+	conn      *websocket.Conn
+	send      chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newConnSession(conn *websocket.Conn) *connSession {
+	return &connSession{
+		conn: conn,
+		send: make(chan []byte, clientSendBuffer),
+		done: make(chan struct{}),
+	}
+}
+
+// close 关闭会话。可以安全地重复调用。
+func (s *connSession) close() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+		_ = s.conn.Close()
+	})
+}
+
+func (s *connSession) write(messageType int, data []byte) error {
+	if err := s.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return err
+	}
+	return s.conn.WriteMessage(messageType, data)
+}
+
 type Client struct {
-	Conn     *websocket.Conn
 	Id       int
 	Status   clientStatus
 	RoomId   int
 	Role     clientRole // 角色
 	LastPong time.Time  // 上次收到PONG的时间
 	Username string     // 用户名
-	Send     chan any   // 发送消息的通道
+
+	// sessionMu 只保护 session 指针，避免重连时旧连接继续写入。
+	sessionMu sync.Mutex
+	session   *connSession
 }
 
-func NewClient(conn *websocket.Conn, id int, username string) *Client {
+func NewClient(id int, username string) *Client {
 	return &Client{
-		Conn:     conn,
 		Id:       id,
 		Status:   userOnline,
 		RoomId:   -1,
 		Role:     roleNone,
 		LastPong: time.Now(),
 		Username: username,
-		Send:     make(chan any, 256),
 	}
 }
 
+// attach 为客户端绑定一条新连接，并关闭旧连接。
+// 返回的新 session 用于启动对应的写协程。
+func (c *Client) attach(conn *websocket.Conn) *connSession {
+	s := newConnSession(conn)
+
+	c.sessionMu.Lock()
+	old := c.session
+	c.session = s
+	c.sessionMu.Unlock()
+
+	if old != nil {
+		old.close()
+	}
+	return s
+}
+
+func (c *Client) currentSession() *connSession {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	return c.session
+}
+
+func (c *Client) isCurrentSession(s *connSession) bool {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	return c.session == s
+}
+
+// closeSession 关闭当前连接（用于注销）。
+func (c *Client) closeSession() {
+	if s := c.currentSession(); s != nil {
+		s.close()
+	}
+}
+
+// sendMessage 只做序列化和入队，绝不直接写连接。
+// 所有写操作都由 writePump 单协程完成，满足 Gorilla 的单写者约束。
 func (c *Client) sendMessage(message any) error {
-	if c.Conn == nil {
-		return fmt.Errorf("client connection is nil")
-	}
-	err := c.Conn.WriteJSON(message)
+	data, err := json.Marshal(message)
 	if err != nil {
-		return err
+		return fmt.Errorf("序列化消息失败: %w", err)
 	}
-	return nil
+	return c.enqueue(data)
+}
+
+func (c *Client) enqueue(data []byte) error {
+	s := c.currentSession()
+	if s == nil {
+		return fmt.Errorf("客户端未连接")
+	}
+
+	select {
+	case <-s.done:
+		return fmt.Errorf("连接已关闭")
+	default:
+	}
+
+	select {
+	case s.send <- data:
+		return nil
+	default:
+		// 慢客户端：写队列已满，主动断开，避免拖垮整个 Hub。
+		s.close()
+		return fmt.Errorf("客户端发送队列已满，连接已关闭")
+	}
+}
+
+// writePump 是该连接唯一的写者，负责发送业务消息与心跳 ping。
+func (c *Client) writePump(s *connSession) {
+	ticker := time.NewTicker(HeartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case data := <-s.send:
+			if err := s.write(websocket.TextMessage, data); err != nil {
+				s.close()
+				return
+			}
+		case <-ticker.C:
+			if err := s.write(websocket.PingMessage, nil); err != nil {
+				s.close()
+				return
+			}
+		case <-s.done:
+			return
+		}
+	}
 }
 
 func (c *Client) startPlay(role clientRole) {
@@ -64,14 +186,13 @@ func (c *Client) startPlay(role clientRole) {
 	c.Status = userPlaying
 }
 
+// sendMessage 直接写入目标连接的有界发送队列。
+// 入队本身是线程安全的，不需要再经过 Hub 命令队列。
 func (ch *ChessHub) sendMessage(client *Client, message any) {
-	ch.commands <- hubCommand{
-		commandType: commandSendMessage,
-		payload: sendMessageRequest{
-			target:  client,
-			message: message,
-		},
+	if client == nil {
+		return
 	}
+	_ = client.sendMessage(message)
 }
 
 // 新增：处理悔棋请求（转发给对手）

@@ -26,6 +26,7 @@ func NewWorkerPool() *WorkerPool {
 	return &WorkerPool{
 		WorkerCount: workerCount,
 		JobQueue:    make(chan Job, queueSize),
+		ErrChan:     make(chan error, queueSize),
 		stopCh:      make(chan struct{}),
 	}
 }
@@ -62,7 +63,11 @@ func (wp *WorkerPool) Start() {
 							err = job.Task()
 						}()
 						if err != nil {
-							wp.ErrChan <- err
+							// 错误上报不能阻塞工作协程
+							select {
+							case wp.ErrChan <- err:
+							default:
+							}
 						}
 					case <-wp.stopCh:
 						return

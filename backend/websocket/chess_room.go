@@ -109,7 +109,7 @@ func (cr *ChessRoom) handleChat(sender *Client, content string) {
 	}
 
 	if target != nil {
-		target.Send <- chatMsg
+		_ = target.sendMessage(chatMsg)
 	}
 }
 

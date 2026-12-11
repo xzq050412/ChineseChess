@@ -59,7 +59,7 @@ func NewChessHub() *ChessHub {
 	hub := &ChessHub{
 		Rooms:            make(map[int](*ChessRoom)),
 		Clients:          make(map[int]*Client),
-		commands:         make(chan hubCommand),
+		commands:         make(chan hubCommand, 1024),
 		spareRooms:       make([]room.RoomInfo, 0),
 		mu:               sync.Mutex{},
 		pool:             pool,
@@ -106,6 +106,14 @@ func (ch *ChessHub) Run() {
 				}
 			case commandUnregister:
 				client := cmd.client
+				ch.mu.Lock()
+				existing, exists := ch.Clients[client.Id]
+				// 客户端已注销，或已经用新连接重连：忽略这条过期的注销命令
+				if !exists || (cmd.session != nil && !existing.isCurrentSession(cmd.session)) {
+					ch.mu.Unlock()
+					return nil
+				}
+				ch.mu.Unlock()
 				roomId := client.RoomId
 				ch.mu.Lock()
 				room, ok := ch.Rooms[roomId]
@@ -171,8 +179,8 @@ func (ch *ChessHub) Run() {
 						// 忽略错误
 					}
 					delete(ch.Clients, client.Id)
-					if client.Conn != nil {
-						client.Conn.Close()
+					if cmd.session == nil || client.isCurrentSession(cmd.session) {
+						client.closeSession()
 					}
 				}
 				// 从匹配池中移除任何残留的该客户端引用，避免再次被匹配
@@ -401,18 +409,24 @@ func (ch *ChessHub) Run() {
 				// 当检测到连接断开时，设置一个定时器等待客户端重连，超时后再真正注销
 				client := cmd.client
 				ch.mu.Lock()
+				existing, exists := ch.Clients[client.Id]
+				if !exists {
+					ch.mu.Unlock()
+					return nil
+				}
+				// 旧连接迟到的断线命令：客户端已经用新连接重连，直接忽略
+				if cmd.session != nil && !existing.isCurrentSession(cmd.session) {
+					ch.mu.Unlock()
+					return nil
+				}
 				// 如果已有定时器则先停止
 				if t, ok := ch.disconnectTimers[client.Id]; ok {
 					t.Stop()
 				}
-				// 标记连接为空
-				if existing, ok := ch.Clients[client.Id]; ok {
-					existing.Conn = nil
-					// 如果该玩家在匹配池中，立即移除，避免在短暂断线时被匹配
-					for i := len(ch.matchPool) - 1; i >= 0; i-- {
-						if ch.matchPool[i].Id == existing.Id {
-							ch.matchPool = append(ch.matchPool[:i], ch.matchPool[i+1:]...)
-						}
+				// 如果该玩家在匹配池中，立即移除，避免在短暂断线时被匹配
+				for i := len(ch.matchPool) - 1; i >= 0; i-- {
+					if ch.matchPool[i].Id == existing.Id {
+						ch.matchPool = append(ch.matchPool[:i], ch.matchPool[i+1:]...)
 					}
 				}
 				// 通知对手：对方断线，正在等待重连
@@ -430,20 +444,36 @@ func (ch *ChessHub) Run() {
 				}
 
 				// 启动定时器，宽限期到达则根据当时状态决定处理方式
-				t := time.AfterFunc(ReconnectGrace, func() {
+				var timer *time.Timer
+				timer = time.AfterFunc(ReconnectGrace, func() {
 					ch.mu.Lock()
+					// 定时器已被重连或新的断线取代
+					if ch.disconnectTimers[client.Id] != timer {
+						ch.mu.Unlock()
+						return
+					}
+					delete(ch.disconnectTimers, client.Id)
+
 					currentClient, exists := ch.Clients[client.Id]
-					ch.mu.Unlock()
 					if !exists {
+						ch.mu.Unlock()
 						return // 玩家已被清理
 					}
+					// 会话已更换说明已经重连成功
+					if cmd.session != nil && !currentClient.isCurrentSession(cmd.session) {
+						ch.mu.Unlock()
+						return
+					}
+					status := currentClient.Status
+					role := currentClient.Role
+					ch.mu.Unlock()
 
 					// 若玩家仍在游戏中，则判对手胜
-					if currentClient.Status == userPlaying {
+					if status == userPlaying {
 						var winner clientRole
-						if currentClient.Role == roleRed {
+						if role == roleRed {
 							winner = roleBlack
-						} else if currentClient.Role == roleBlack {
+						} else if role == roleBlack {
 							winner = roleRed
 						} else {
 							winner = roleNone
@@ -458,14 +488,11 @@ func (ch *ChessHub) Run() {
 						ch.commands <- hubCommand{
 							commandType: commandUnregister,
 							client:      currentClient,
+							session:     cmd.session,
 						}
 					}
-					// 清理定时器记录
-					ch.mu.Lock()
-					delete(ch.disconnectTimers, client.Id)
-					ch.mu.Unlock()
 				})
-				ch.disconnectTimers[client.Id] = t
+				ch.disconnectTimers[client.Id] = timer
 				ch.mu.Unlock()
 			case commandJoin:
 				joinMsg := cmd.payload.(joinMessage)
@@ -718,6 +745,7 @@ func (ch *ChessHub) HandleConnection(c *gin.Context) {
 
 	// 检查是否已有客户端实例（短时重连）
 	var client *Client
+	var session *connSession
 	ch.mu.Lock()
 	existing, exists := ch.Clients[id]
 	if exists {
@@ -726,11 +754,12 @@ func (ch *ChessHub) HandleConnection(c *gin.Context) {
 			t.Stop()
 			delete(ch.disconnectTimers, id)
 		}
-		// 复用现有客户端结构，仅替换连接
-		existing.Conn = conn
+		// 复用现有客户端结构，仅替换连接。
+		// attach 会关闭旧连接，旧连接的读协程随后发出的断线命令会被识别为过期命令。
 		existing.LastPong = time.Now()
 		existing.Username = user.Name
 		client = existing
+		session = client.attach(conn)
 
 		// 更新在线状态为 true（重连成功）
 		if err := database.GetMysqlDb().Model(&modeluser.User{}).Where("id = ?", id).Update("online", true).Error; err != nil {
@@ -747,6 +776,9 @@ func (ch *ChessHub) HandleConnection(c *gin.Context) {
 			existing.Role = roleNone
 		}
 		ch.mu.Unlock()
+
+		// 新连接的唯一写协程
+		go client.writePump(session)
 
 		// 通知客户端重连成功
 		client.sendMessage(NormalMessage{BaseMessage: BaseMessage{Type: messageNormal}, Message: "重连成功"})
@@ -785,10 +817,13 @@ func (ch *ChessHub) HandleConnection(c *gin.Context) {
 		}
 	} else {
 		ch.mu.Unlock()
-		client = NewClient(conn, id, user.Name)
+		client = NewClient(id, user.Name)
+		session = client.attach(conn)
+		go client.writePump(session)
 		ch.commands <- hubCommand{
 			commandType: commandRegister,
 			client:      client,
+			session:     session,
 		}
 	}
 
@@ -805,24 +840,13 @@ func (ch *ChessHub) HandleConnection(c *gin.Context) {
 
 	conn.SetReadDeadline(time.Now().Add(HeartbeatTimeout))
 
-	go func() {
-		ticker := time.NewTicker(HeartbeatInterval)
-		defer ticker.Stop()
-
-		for range ticker.C {
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				fmt.Printf("发送 ping 失败: %v\n", err)
-				return
-			}
-		}
-	}()
-
+	// 心跳 ping 已由 writePump 负责，保证同一连接只有一个写者。
 	// 断开时不立即注销，而是进入断线等待流程，使用 commandDisconnect 启动定时器
 	defer func() {
 		ch.commands <- hubCommand{
 			commandType: commandDisconnect,
 			client:      client,
+			session:     session,
 		}
 	}()
 
