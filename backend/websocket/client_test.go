@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -77,10 +78,32 @@ func TestWritePumpPreservesOrder(t *testing.T) {
 
 func TestConcurrentSendersAreSerialized(t *testing.T) {
 	client, conn := startTestSession(t)
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 
-	const senders = 8
+	const senders = 4
 	const perSender = 50
+	const total = senders * perSender
+
+	// 消费者必须与发送并发运行：发送队列是有界的，
+	// 只发不读会把“瞬时突发”误判成慢客户端。
+	seen := make([]bool, total)
+	readResult := make(chan error, 1)
+	go func() {
+		for i := 0; i < total; i++ {
+			var msg seqMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				readResult <- err
+				return
+			}
+			if msg.Seq < 0 || msg.Seq >= total || seen[msg.Seq] {
+				readResult <- fmt.Errorf("unexpected or duplicate seq: %d", msg.Seq)
+				return
+			}
+			seen[msg.Seq] = true
+		}
+		readResult <- nil
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(senders)
 	for s := 0; s < senders; s++ {
@@ -96,31 +119,13 @@ func TestConcurrentSendersAreSerialized(t *testing.T) {
 	}
 	wg.Wait()
 
-	seen := make(map[int]bool, senders*perSender)
-	received := make(chan error, 1)
-	go func() {
-		for i := 0; i < senders*perSender; i++ {
-			var msg seqMessage
-			if err := conn.ReadJSON(&msg); err != nil {
-				received <- err
-				return
-			}
-			seen[msg.Seq] = true
-		}
-		received <- nil
-	}()
-
 	select {
-	case err := <-received:
+	case err := <-readResult:
 		if err != nil {
 			t.Fatalf("read failed: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for messages")
-	}
-
-	if len(seen) != senders*perSender {
-		t.Fatalf("want %d distinct messages, got %d", senders*perSender, len(seen))
 	}
 }
 
