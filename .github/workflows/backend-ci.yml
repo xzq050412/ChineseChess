@@ -41,4 +41,15 @@ jobs:
         run: go vet ./...
 
       - name: Test with race detector
-        run: go test -race -count=1 ./... -v
+        shell: bash
+        run: |
+          set +e
+          go test -race -count=1 ./... -v 2>&1 | tee /tmp/test.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            # 把失败关键行输出为注解，便于快速定位问题
+            grep -E -- "--- FAIL|DATA RACE|panic:|\.go:[0-9]+:" /tmp/test.log | head -30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit "$code"
